@@ -306,6 +306,12 @@ async def init_attempt(
     all_concepts, _, _, _ = _build_item_pools(eligible)
 
     items = await _filter_repeat_correct_items(attempt, eligible)
+
+    # A resumed attempt already has responses; never present an item it has answered
+    if items:
+        seen_ids = {r.itemId for r in await repo.list_responses(attempt_id)}
+        items = [q for q in items if q.id not in seen_ids]
+
     if not items:
         # Nothing to ask
         return {}, None
