@@ -4,6 +4,7 @@ Core orchestration that binds DB state <-> engine adapter.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 from adaptivetesting.models import ItemPool, TestItem
 
@@ -112,20 +113,117 @@ def _snapshot_payload(theta: dict[str, float], mastery: dict[str, bool]) -> str:
     return json.dumps(snapshot)
 
 
-def _find_test_item_by_irt_params(
-        model: MultidimensionalModel,
-        a: float,
-        b: float,
-        c: float,
-    ) -> TestItem | None:
-    """Find a TestItem in the model's pools that matches the given IRT parameters."""
-    for _, uni_model in model.models.items():
-        for test_item in uni_model.adaptive_test.item_pool.test_items:
-            if (abs(test_item.a - a) < 0.001 and
-                abs(test_item.b - b) < 0.001 and
-                abs(test_item.c - c) < 0.001):
-                return test_item
-    return None
+def _history_by_concept(responses, concepts) -> dict[str, list[tuple[int, TestItem]]]:
+    """
+    Turn an enrollment's past responses into (response, TestItem) pairs per concept,
+    the evidence each concept's theta is estimated from.
+
+    Only the latest response to each item counts: answering the same question
+    again is not independent evidence, and the latest answer best reflects what
+    the student knows now. Responses to items outside `concepts`, or to items
+    without IRT parameters (which are never put in pools either), are skipped.
+
+    Args:
+        responses: Response records with item included, oldest first.
+        concepts:  The concepts to build histories for.
+    """
+    latest = {}
+    for r in responses:  # oldest first, so a later response replaces an earlier one
+        latest[r.itemId] = r
+
+    history: dict[str, list[tuple[int, TestItem]]] = {c: [] for c in concepts}
+    for r in latest.values():
+        it = r.item
+        if it is None or it.moduleId not in history:
+            continue
+        if it.irtA is None or it.irtB is None or it.irtC is None:
+            continue
+        ti = _make_test_item(a=float(it.irtA), b=float(it.irtB), c=float(it.irtC))
+        history[it.moduleId].append((1 if r.isCorrect else 0, ti))
+    return history
+
+
+def estimate_thetas(
+    responses,
+    concepts,
+    prior_mu: float | None = None,
+    prior_sigma2: float | None = None,
+) -> dict[str, float]:
+    """
+    Estimate theta per concept from an enrollment's responses alone, as
+    init_attempt and step_attempt do, without any item pool or quiz.
+
+    Used to recompute stored Theta rows (studycat_service.scripts.recompute_thetas).
+
+    Args:
+        responses:    Response records with item included, oldest first.
+        concepts:     Concepts to estimate; one with no responses gets prior_mu.
+        prior_mu:     Normal prior mean; settings.prior_mu if None.
+        prior_sigma2: Normal prior variance; settings.prior_sigma2 if None.
+    """
+    concepts = list(concepts)
+    model = build_multidim_model(
+        concepts=concepts,
+        pools_by_concept={},
+        prior_mu=settings.prior_mu if prior_mu is None else prior_mu,
+        prior_sigma2=settings.prior_sigma2 if prior_sigma2 is None else prior_sigma2,
+        mastery_thresholds={},
+    )
+    for skill, pairs in _history_by_concept(responses, concepts).items():
+        model.models[skill].load_history(pairs)
+    return {skill: uni.get_theta() for skill, uni in model.models.items()}
+
+
+async def _build_model_from_history(
+    attempt,
+    concepts: list[str],
+    pools: dict[str, ItemPool],
+    prior_mu: float,
+    prior_sigma2: float,
+    extra_responses=(),
+) -> tuple[MultidimensionalModel, dict[str, float]]:
+    """
+    Build the model for an attempt and estimate each concept's theta from the
+    enrollment's full response history.
+
+    Theta is always the estimate from the global prior plus every response the
+    student has given to items in that concept, across all attempts and quizzes,
+    including the current attempt's. Nothing stored from an earlier request is
+    used as a starting point, so a response is never counted twice and requests
+    that overlap (e.g. two open attempts) cannot overwrite each other's evidence.
+    Theta rows in the DB are a cache of this estimate, written by step_attempt.
+
+    Args:
+        attempt:         The Attempt the model is for.
+        concepts:        Concepts to model: the quiz's whole scope, including
+                         concepts with no items left to ask.
+        pools:           Items still available to ask, per concept.
+        prior_mu:        Normal prior mean.
+        prior_sigma2:    Normal prior variance.
+        extra_responses: Responses not yet in the DB to count as well.
+
+    Returns:
+        The model, with each concept's theta and mastery flag set, and the
+        mastery thresholds it was built with.
+    """
+    quiz_modules = await repo.get_quiz_modules(attempt.quizId)
+    module_thresholds = {qm.moduleId: qm.masteryThreshold for qm in quiz_modules}
+    thr = {c: module_thresholds[c] for c in concepts}
+
+    model = build_multidim_model(
+        concepts=concepts,
+        pools_by_concept=pools,
+        prior_mu=prior_mu,
+        prior_sigma2=prior_sigma2,
+        mastery_thresholds=thr,
+    )
+
+    responses = await repo.list_responses_for_enrollment(attempt.enrollmentId, concepts)
+    history = _history_by_concept([*responses, *extra_responses], concepts)
+    for skill, pairs in history.items():
+        model.models[skill].load_history(pairs)
+
+    return model, thr
 
 
 async def _filter_repeat_correct_items(attempt, items):
@@ -169,9 +267,9 @@ async def init_attempt(
     Initialise an attempt and select the first item to present to the student.
 
     Loads the attempt and its eligible items from the DB, builds per-concept
-    ItemPools, seeds theta from any prior history stored against the
-    enrollment, constructs the MultidimensionalModel, and selects the first
-    item using the maximum information criterion.
+    ItemPools, constructs the MultidimensionalModel, estimates theta from the
+    enrollment's full response history (see _build_model_from_history), and
+    selects the first item using the maximum information criterion.
 
     If modules is provided, the model is scoped to only those concepts;
     otherwise all concepts present in the item pool are used. prior_mu and
@@ -191,8 +289,8 @@ async def init_attempt(
     Returns:
         A tuple of:
           - theta:     Dict mapping each concept to its current ability
-                       estimate. Will equal the stored value from a prior
-                       session if one exists, otherwise prior_mu.
+                       estimate, from the enrollment's past responses; prior_mu
+                       for a concept with none.
           - next_item: The first PublicItem to show the student, or None if
                        no eligible items exist for this quiz.
 
@@ -203,38 +301,33 @@ async def init_attempt(
     if not attempt:
         raise ValueError("Unknown attempt_id")
 
-    items = await repo.list_eligible_items_for_quiz(attempt.quizId)
-    items = await _filter_repeat_correct_items(attempt, items)
+    eligible = await repo.list_eligible_items_for_quiz(attempt.quizId)
+    # The quiz's scope, including concepts whose items have all been answered correctly
+    all_concepts, _, _, _ = _build_item_pools(eligible)
+
+    items = await _filter_repeat_correct_items(attempt, eligible)
     if not items:
         # Nothing to ask
         return {}, None
 
-    # Build pools and model
-    all_concepts, pools, ti2id, ti2skill = _build_item_pools(items)
+    _, pools, _, _ = _build_item_pools(items)
 
-    # Scope modules if provided; else use all_concepts from pool
+    # Scope modules if provided; else use the quiz's concepts
     effective_concepts = modules or all_concepts
 
-    # Load existing theta values from database
-    existing_thetas = await repo.get_thetas_for_enrollment(
-        attempt.enrollmentId,
-        effective_concepts,
-    )
-
-    # Mastery thresholds
-    quiz_modules = await repo.get_quiz_modules(attempt.quizId)
-    module_thresholds = {qm.moduleId: qm.masteryThreshold for qm in quiz_modules}
-
-    thr = {c: module_thresholds[c] for c in effective_concepts}
-
-    model = build_multidim_model(
+    model, _ = await _build_model_from_history(
+        attempt,
         concepts=effective_concepts,
-        pools_by_concept=pools,
+        pools=pools,
         prior_mu=prior_mu if prior_mu is not None else settings.prior_mu,
         prior_sigma2=prior_sigma2 if prior_sigma2 is not None else settings.prior_sigma2,
-        mastery_thresholds=thr,
-        existing_thetas=existing_thetas,
     )
+
+    # Still offer a first item from concepts mastered in earlier attempts: an attempt
+    # that ends before asking anything shows the student an empty results page. The
+    # first answer's step reports MASTERED if the student is still above threshold.
+    for uni in model.models.values():
+        uni.mastery_reached = False
 
     # Choose first item
     next_item, chosen_skill = choose_next_item(model)
@@ -282,79 +375,31 @@ async def step_attempt(
     if not attempt:
         raise ValueError("Unknown attempt_id")
 
-    # Pull scope items
-    items = await repo.list_eligible_items_for_quiz(attempt.quizId)
-    items = await _filter_repeat_correct_items(attempt, items)
+    eligible = await repo.list_eligible_items_for_quiz(attempt.quizId)
+    # Theta is estimated for the quiz's whole scope, including concepts with no items
+    # left to ask, so the concept of an item that was the last of its kind still updates
+    concepts, _, _, _ = _build_item_pools(eligible)
+    if not concepts:
+        # Nothing in scope
+        return {}, {}, None, True, False
+
+    items = await _filter_repeat_correct_items(attempt, eligible) or []
     response = await repo.get_response_by_id(response_id)
     all_responses = await repo.list_responses(attempt_id)
 
+    # Items still available to ask: not already asked in this attempt
     seen_ids = {r.itemId for r in all_responses}
     if response:
         seen_ids.add(response.itemId)
-
     items = [q for q in items if q.id not in seen_ids]
-
-    if not items:
-        # No items left in scope
-        return {}, {}, None, True, False
-
-    # Build pools/model
-    concepts, pools, ti2id, ti2skill = _build_item_pools(items)
-
-    # Load existing theta values from database
-    existing_thetas = await repo.get_thetas_for_enrollment(
-        attempt.enrollmentId,
-        concepts,
-    )
-
-    quiz_modules = await repo.get_quiz_modules(attempt.quizId)
-    module_thresholds = {qm.moduleId: qm.masteryThreshold for qm in quiz_modules}
-    thr = {c: module_thresholds[c] for c in concepts}
-    model = build_multidim_model(
-        concepts=concepts,
-        pools_by_concept=pools,
-        prior_mu=settings.prior_mu,
-        prior_sigma2=settings.prior_sigma2,
-        mastery_thresholds=thr,
-        existing_thetas=existing_thetas,
-    )
-
-    # Replay previous responses for this attempt
-    for prev_response in all_responses:
-        # Skip the current response (we'll process it separately)
-        if prev_response.id == response_id:
-            continue
-
-        # Replay previous response
-        is_correct = bool(prev_response.isCorrect)
-        skill = prev_response.item.moduleId
-        prev_ti = _find_test_item_by_irt_params(
-            model,
-            float(prev_response.item.irtA),
-            float(prev_response.item.irtB),
-            float(prev_response.item.irtC)
-        )
-        if prev_ti:
-            model.models[skill].record_response(1 if is_correct else 0, prev_ti)
+    _, pools, _, _ = _build_item_pools(items)
 
     used_response_id: str | None = None
+    extra_responses = []
 
     if response:
+        # The response is in the DB, so it is part of the enrollment's history
         used_response_id = response.id
-        # DB has truth for correctness
-        is_correct = bool(response.isCorrect)
-        # Identify skill by the item's moduleId
-        skill = response.item.moduleId
-        # Find the TestItem in the model that matches this response
-        prev_ti = _find_test_item_by_irt_params(
-            model,
-            float(response.item.irtA),
-            float(response.item.irtB),
-            float(response.item.irtC)
-        )
-        if prev_ti:
-            # Record the response into the correct skill model
-            model.models[skill].record_response(1 if is_correct else 0, prev_ti)
     elif item_id is not None and answer_index is not None:
         # Fallback: compute correctness without DB response
         db_item = await repo.get_item_by_id(item_id)
@@ -365,19 +410,21 @@ async def step_attempt(
         if not correct_opt:
             raise ValueError("Item has no correct option in DB")
         is_correct = (_label_from_index(answer_index) == correct_opt.label)
-        skill = db_item.moduleId
-        # Find the TestItem in the model that matches this item
-        prev_ti = _find_test_item_by_irt_params(
-            model,
-            float(db_item.irtA),
-            float(db_item.irtB),
-            float(db_item.irtC)
+        extra_responses.append(
+            SimpleNamespace(itemId=db_item.id, isCorrect=is_correct, item=db_item)
         )
-        if prev_ti:
-            model.models[skill].record_response(1 if is_correct else 0, prev_ti)
     else:
         # No response to apply (first step after init)
         pass
+
+    model, thr = await _build_model_from_history(
+        attempt,
+        concepts=concepts,
+        pools=pools,
+        prior_mu=settings.prior_mu,
+        prior_sigma2=settings.prior_sigma2,
+        extra_responses=extra_responses,
+    )
 
     # Compute current theta and naive mastery
     theta = {s: m.get_theta() for s, m in model.models.items()}
