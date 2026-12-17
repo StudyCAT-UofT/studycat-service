@@ -8,15 +8,16 @@ Each instance of `UnidimensionalModel` tracks a single skill or concept for a st
 ### UnidimensionalModel Methods
 
 - `get_theta()`: Returns the current estimated ability value (theta) as a float.
-- `set_theta(theta: float)`: Sets the current ability estimate directly. Used to seed the model with a stored theta value at the start of a session.
+- `set_theta(theta: float)`: Sets the current ability estimate directly.
 - `get_next_item()`: Returns the `TestItem` object associated with the next question that should be asked. Item selection strategy can be customised via the `item_selector` parameter at construction time. Defaults to maximum information criterion. Returns `None` if no items remain in the pool.
-- `record_response(response: int, item: TestItem)`: Records a correct (1) or incorrect (0) response to a particular item and updates the theta estimate.
+- `record_responses(responses: list[tuple[int, TestItem]])`: Records correct (1) or incorrect (0) responses to items and updates the theta estimate once over all of them. The items need not be in the item pool, which is left unchanged. Used to estimate theta from a student's past responses.
+- `record_response(response: int, item: TestItem)`: Records a correct (1) or incorrect (0) response to an item in the pool, removes the item from the pool, and updates the theta estimate.
 
 ### UnidimensionalModel Attributes
 
 - `skill (str)`: The skill/concept this model is tracking.
 - `mastery_threshold (float)`: The theta value at which the student is considered to have mastered this skill.
-- `mastery_reached (bool)`: `True` once theta has exceeded `mastery_threshold`.
+- `mastery_reached (bool)`: `True` if theta exceeded `mastery_threshold` when responses were last recorded.
 - `questions_left (bool)`: `False` once the item pool is exhausted.
 
 ## MultidimensionalModel

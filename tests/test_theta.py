@@ -101,3 +101,74 @@ class TestThetaGrowth:
         for item in items:
             model.models["math"].record_response(0, item)
         assert model.models["math"].get_theta() < theta_start
+
+
+class TestRecordResponses:
+    """
+    record_responses estimates theta from responses given earlier (possibly to
+    items that are no longer in the pool) without touching the pool.
+    """
+
+    def _model(self, threshold=2.0):
+        from studycat_service.engine.adapter import _make_test_item, build_multidim_model
+
+        pool = [_make_test_item(a=1.0, b=0.5, c=0.2)]
+        return build_multidim_model(
+            concepts=["math"],
+            pools_by_concept={"math": ItemPool(pool)},
+            prior_mu=0.0,
+            prior_sigma2=1.0,
+            mastery_thresholds={"math": threshold},
+        ).models["math"]
+
+    def _responses(self, correct):
+        from studycat_service.engine.adapter import _make_test_item
+
+        difficulties = [-1.0, 0.0, 1.0][: len(correct)]
+        return [
+            (r, _make_test_item(a=1.0, b=b, c=0.2))
+            for r, b in zip(correct, difficulties, strict=True)
+        ]
+
+    def test_matches_recording_the_same_responses(self, pool_items):
+        """
+        Recording responses together gives the same theta as recording them
+        one by one: the estimate depends only on the responses, not on how
+        they were fed in.
+        """
+        from studycat_service.engine.adapter import build_multidim_model
+
+        responses = self._responses([1, 0, 1])
+        together = self._model()
+        together.record_responses(responses)
+
+        one_by_one = build_multidim_model(
+            concepts=["math"],
+            pools_by_concept={"math": ItemPool([ti for _, ti in responses])},
+            prior_mu=0.0,
+            prior_sigma2=1.0,
+            mastery_thresholds={"math": 2.0},
+        ).models["math"]
+        for (r, _), ti in zip(responses, pool_items(one_by_one), strict=True):
+            one_by_one.record_response(r, ti)
+
+        assert together.get_theta() == one_by_one.get_theta()
+
+    def test_pool_is_untouched(self, pool_items):
+        """The items need not be in the pool, and the pool keeps its items."""
+        model = self._model()
+        before = pool_items(model)
+        model.record_responses(self._responses([1, 1]))
+        assert pool_items(model) == before
+
+    def test_no_responses_keeps_prior(self):
+        model = self._model()
+        model.record_responses([])
+        assert model.get_theta() == 0.0
+        assert model.mastery_reached is False
+
+    def test_sets_mastery_from_final_theta(self):
+        model = self._model(threshold=0.1)
+        model.record_responses(self._responses([1, 1, 1]))
+        assert model.get_theta() > 0.1
+        assert model.mastery_reached is True

@@ -100,6 +100,7 @@ def _make_response(response_id, db_item, is_correct=True):
     """
     r = MagicMock()
     r.id        = response_id
+    r.itemId    = db_item.id
     r.isCorrect = is_correct
     r.item      = db_item
     return r

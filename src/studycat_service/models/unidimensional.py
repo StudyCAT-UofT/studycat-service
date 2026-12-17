@@ -105,21 +105,37 @@ class UnidimensionalModel:
             self.questions_left = False
             return None
 
-    def record_response(self, response: int, item: TestItem) -> None:
+    def record_responses(self, responses: list[tuple[int, TestItem]]) -> None:
         """
-        Record a response and update ability estimate.
-        """
-        # store response + item
-        self.adaptive_test.response_pattern.append(response)
-        self.adaptive_test.answered_items.append(item)
-        self.adaptive_test.item_pool.delete_item(item)
+        Record responses and update the ability estimate once over all of them.
 
-        # update theta using TestAssembler's estimation method
+        The items need not be in the item pool, which is left unchanged. Sets
+        mastery_reached from the new theta, so this skill stops being asked once
+        the student is over the mastery threshold. With no responses, theta is
+        unchanged.
+
+        Arguments:
+            responses: (response, item) pairs, response being 1 if correct and 0 if not.
+        """
+        if not responses:
+            return
+        for response, item in responses:
+            self.adaptive_test.response_pattern.append(response)
+            self.adaptive_test.answered_items.append(item)
+
         est, se = self.adaptive_test.estimate_ability_level()
         self.adaptive_test.ability_level = est
         self.adaptive_test.standard_error = se
+        self.mastery_reached = self.get_theta() > self.mastery_threshold
 
-        # if the student has reached the mastery threshold, stop asking questions from this skill
+    def record_response(self, response: int, item: TestItem) -> None:
+        """
+        Record a response to an item in the pool, remove the item from the pool,
+        and update the ability estimate.
 
-        if self.get_theta() > self.mastery_threshold:
-            self.mastery_reached = True
+        Arguments:
+            response: 1 if correct and 0 if not.
+            item:     The TestItem answered. Must be the object held by the pool.
+        """
+        self.adaptive_test.item_pool.delete_item(item)
+        self.record_responses([(response, item)])

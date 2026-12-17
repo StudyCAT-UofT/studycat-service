@@ -167,14 +167,74 @@ class TestPublicItemPayload:
 
 
 # ---------------------------------------------------------------------------
+# Orchestration helpers
+# ---------------------------------------------------------------------------
+
+CORE_REPO = "studycat_service.service.core.repo"
+
+
+def _patch_repo(
+    *,
+    attempt,
+    eligible,
+    quiz_modules,
+    history=(),
+    attempt_responses=(),
+    response=None,
+    quiz=None,
+    correct_item_ids=(),
+):
+    """
+    Patch every repo call init_attempt and step_attempt make, returning the
+    ExitStack and a dict of the mocks by repo function name.
+
+    history is the enrollment's full response history (all attempts), as
+    list_responses_for_enrollment returns it; attempt_responses is the current
+    attempt's responses, as list_responses returns them. get_thetas_for_enrollment
+    is patched only so tests can assert it is never used.
+    """
+    from contextlib import ExitStack
+
+    mocks = {
+        "get_attempt": AsyncMock(return_value=attempt),
+        "list_eligible_items_for_quiz": AsyncMock(return_value=list(eligible)),
+        "get_quiz_modules": AsyncMock(return_value=list(quiz_modules)),
+        "list_responses_for_enrollment": AsyncMock(return_value=list(history)),
+        "list_responses": AsyncMock(return_value=list(attempt_responses)),
+        "get_response_by_id": AsyncMock(return_value=response),
+        "get_quiz": AsyncMock(
+            return_value=quiz if quiz is not None else MagicMock(repeatCorrectQuestions=True)
+        ),
+        "get_correct_item_ids_for_enrollment_and_quiz": AsyncMock(
+            return_value=set(correct_item_ids)
+        ),
+        "get_thetas_for_enrollment": AsyncMock(return_value={}),
+        "upsert_theta": AsyncMock(),
+        "attach_engine_snapshot_to_response": AsyncMock(),
+    }
+    stack = ExitStack()
+    for name, mock in mocks.items():
+        stack.enter_context(patch(f"{CORE_REPO}.{name}", mock))
+    return stack, mocks
+
+
+def _items(make_db_item, n, module_id="math"):
+    """n items in one module with spread-out difficulties and distinct ids."""
+    return [
+        make_db_item(module_id=module_id, item_id=f"{module_id}-{k}", b=-1.5 + 0.4 * k)
+        for k in range(n)
+    ]
+
+
+# ---------------------------------------------------------------------------
 # init_attempt
 # ---------------------------------------------------------------------------
 
 class TestInitAttempt:
     """
     init_attempt loads the attempt and eligible items from the DB, builds the
-    IRT model (seeding theta from any stored history), and returns the initial
-    theta dict and the first item to show the student.
+    IRT model with theta estimated from the enrollment's response history, and
+    returns the initial theta dict and the first item to show the student.
 
     All repo calls are mocked so tests run without a database.
     """
@@ -186,73 +246,82 @@ class TestInitAttempt:
         make_attempt
         ):
         """
-        Happy-path: given a valid attempt, one eligible item, no prior theta
-        history, and a quiz module, init_attempt should return a theta dict
-        keyed by 'math' and a PublicItem whose skill is 'math'. Confirms the
-        basic wiring between pool construction, model initialisation, and item
-        selection all work end-to-end.
+        Happy-path: given a valid attempt, one eligible item, no response
+        history, and a quiz module, init_attempt should return theta at the
+        prior (0.0) for 'math' and a PublicItem whose skill is 'math'.
         """
         from studycat_service.service.core import init_attempt
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=make_attempt()), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[make_db_item()]), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={}), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module()]), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
-
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=[make_db_item()],
+            quiz_modules=[make_quiz_module()],
+        )
+        with stack:
             theta, public = await init_attempt("attempt1", ["math"], None, None)
 
-        assert "math" in theta
+        assert theta == {"math": 0.0}
         assert public is not None
         assert public.skill == "math"
 
     @pytest.mark.asyncio
-    async def test_existing_thetas_seed_model(self, make_db_item, make_quiz_module, make_attempt):
+    async def test_theta_estimated_from_history(
+        self,
+        make_db_item,
+        make_quiz_module,
+        make_attempt,
+        make_response,
+        ):
         """
-        When the enrollment already has a stored theta for a skill (from a
-        previous session), init_attempt must load that value into the model
-        before choosing the first item. The returned theta for 'math' should
-        equal the stored value (1.8) rather than the default prior_mu.
-        Confirms that historical progress is not discarded on re-entry.
+        Correct answers in earlier attempts must raise the initial theta above
+        the prior, without consulting the stored Theta rows: they are only a
+        cache of this estimate.
         """
         from studycat_service.service.core import init_attempt
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=make_attempt()), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock, return_value=[make_db_item()]), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={"math": 1.8}), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module()]), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
-
-            theta, _ = await init_attempt("attempt1", ["math"], 0.0, 1.0)
-
-        assert abs(theta["math"] - 1.8) < 1e-4, (
-            f"Expected seeded theta 1.8, got {theta['math']}"
+        items = _items(make_db_item, 6)
+        history = [make_response(f"r{k}", items[k], is_correct=True) for k in range(3)]
+        stack, mocks = _patch_repo(
+            attempt=make_attempt(),
+            eligible=items,
+            quiz_modules=[make_quiz_module(threshold=3.0)],
+            history=history,
         )
+        with stack:
+            theta, public = await init_attempt("attempt1", None, None, None)
+
+        assert theta["math"] > 0.0
+        assert public is not None
+        mocks["get_thetas_for_enrollment"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_concept_mastered_earlier_still_offers_first_item(
+        self,
+        make_db_item,
+        make_quiz_module,
+        make_attempt,
+        make_response,
+        ):
+        """
+        If the student's history already puts them over the threshold,
+        init_attempt must still return a first item: an attempt that finishes
+        before asking anything shows the student an empty results page.
+        """
+        from studycat_service.service.core import init_attempt
+
+        items = _items(make_db_item, 8)
+        history = [make_response(f"r{k}", items[k], is_correct=True) for k in range(5)]
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=items,
+            quiz_modules=[make_quiz_module(threshold=0.1)],
+            history=history,
+        )
+        with stack:
+            theta, public = await init_attempt("attempt1", None, None, None)
+
+        assert theta["math"] > 0.1
+        assert public is not None
 
     @pytest.mark.asyncio
     async def test_no_items_returns_empty(self, make_attempt):
@@ -264,16 +333,8 @@ class TestInitAttempt:
         """
         from studycat_service.service.core import init_attempt
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=make_attempt()), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[]), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
-
+        stack, _ = _patch_repo(attempt=make_attempt(), eligible=[], quiz_modules=[])
+        with stack:
             theta, public = await init_attempt("attempt1", None, None, None)
 
         assert theta  == {}
@@ -299,27 +360,15 @@ class TestInitAttempt:
         answered = make_db_item(item_id="answered", b=0.0)
         fresh = make_db_item(item_id="fresh", b=2.5)
         prior = make_response("r1", answered)
-        prior.itemId = "answered"
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=make_attempt()), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[answered, fresh]), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[prior]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={}), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module()]), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(repeatCorrectQuestions=True)):
-
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=[answered, fresh],
+            quiz_modules=[make_quiz_module()],
+            history=[prior],
+            attempt_responses=[prior],
+        )
+        with stack:
             _, public = await init_attempt("attempt1", ["math"], 0.0, 1.0)
 
         assert public is not None
@@ -370,9 +419,7 @@ class TestInitAttempt:
         """
         from studycat_service.service.core import init_attempt
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=None):
+        with patch(f"{CORE_REPO}.get_attempt", new_callable=AsyncMock, return_value=None):
             with pytest.raises(ValueError, match="Unknown attempt_id"):
                 await init_attempt("bad", None, None, None)
 
@@ -383,220 +430,247 @@ class TestInitAttempt:
 
 class TestStepAttempt:
     """
-    step_attempt replays all prior responses for the attempt to reconstruct
-    the IRT model state, applies the latest response, persists theta and a
+    step_attempt estimates theta from the enrollment's full response history
+    (which includes the response just recorded), persists theta and a
     snapshot, and returns the next item (or signals completion).
 
-    All repo calls are mocked. The DB item mock uses matching IRT parameters
-    so _find_test_item_by_irt_params can locate the correct TestItem when
-    replaying.
+    All repo calls are mocked. Responses carry the itemId of their item, as
+    real Response rows do, so the "already asked" filter behaves as in
+    production.
     """
 
+    async def _step(self, make_attempt, make_quiz_module, *, eligible, history,
+                    attempt_responses=None, fixed_length=10, threshold=3.0, **kw):
+        """Run step_attempt on the last response of attempt_responses (default: history)."""
+        from studycat_service.service.core import step_attempt
+
+        if attempt_responses is None:
+            attempt_responses = history
+        current = attempt_responses[-1]
+        stack, mocks = _patch_repo(
+            attempt=make_attempt(fixed_length=fixed_length),
+            eligible=eligible,
+            quiz_modules=[make_quiz_module(threshold=threshold)],
+            history=history,
+            attempt_responses=attempt_responses,
+            response=current,
+            **kw,
+        )
+        with stack:
+            result = await step_attempt("attempt1", current.id)
+        return result, mocks
+
     @pytest.mark.asyncio
-    async def test_correct_response_increases_theta(
-        self,
-        make_db_item,
-        make_quiz_module,
-        make_attempt,
-        make_response
+    @pytest.mark.parametrize("n_answered", [1, 3, 5])
+    async def test_correct_responses_increase_theta(
+        self, make_db_item, make_quiz_module, make_attempt, make_response, n_answered
         ):
         """
-        After processing one correct response for a math item, the returned
-        theta dict should show a value above 0.0 (the default prior_mu).
-        Confirms that the response is applied to the model and that the
-        resulting theta is propagated back to the caller correctly. Uses
-        fixed_length=5 so the attempt is not immediately finished.
+        Regression: the answered item is removed from the pool of items left
+        to ask, and theta used to be updated only through that pool, so it
+        stayed at the prior however the student answered. Correct answers
+        must raise theta above 0.0, and it must be persisted.
+        """
+        items = _items(make_db_item, 10)
+        history = [make_response(f"r{k}", items[k], is_correct=True) for k in range(n_answered)]
+
+        (theta, _, _, _, _), mocks = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history
+        )
+
+        assert theta["math"] > 0.0
+        mocks["upsert_theta"].assert_any_await("enr1", "math", theta["math"])
+
+    @pytest.mark.asyncio
+    async def test_incorrect_responses_decrease_theta(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """Incorrect answers must lower theta below the prior."""
+        items = _items(make_db_item, 10)
+        history = [make_response(f"r{k}", items[k], is_correct=False) for k in range(3)]
+
+        (theta, _, _, _, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history
+        )
+
+        assert theta["math"] < 0.0
+
+    @pytest.mark.asyncio
+    async def test_theta_does_not_depend_on_attempt_boundaries(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        The same history must give the same theta whether its responses were
+        all in this attempt or mostly in earlier ones. Each response counts
+        exactly once: none is counted again because an earlier step stored a
+        theta that already included it.
+        """
+        items = _items(make_db_item, 10)
+        history = [
+            make_response(f"r{k}", items[k], is_correct=k % 3 != 0) for k in range(6)
+        ]
+
+        (all_in_attempt, _, _, _, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history
+        )
+        (last_in_attempt, _, _, _, _), mocks = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history,
+            attempt_responses=history[-1:],
+        )
+
+        assert all_in_attempt["math"] == pytest.approx(last_in_attempt["math"])
+        mocks["get_thetas_for_enrollment"].assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_only_latest_response_to_an_item_counts(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        An item answered wrong in an earlier attempt and right later counts
+        once, as correct.
+        """
+        items = _items(make_db_item, 10)
+        repeated = [
+            make_response("old", items[0], is_correct=False),
+            make_response("new", items[0], is_correct=True),
+        ]
+        once = [make_response("new", items[0], is_correct=True)]
+
+        (theta_repeated, _, _, _, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=repeated,
+            attempt_responses=repeated[-1:],
+        )
+        (theta_once, _, _, _, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=once,
+        )
+
+        assert theta_repeated["math"] == pytest.approx(theta_once["math"])
+
+    @pytest.mark.asyncio
+    async def test_last_item_of_a_concept_still_updates_theta(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        When the answered item was the last one left in scope, step_attempt
+        must still estimate and persist theta for its concept before
+        finishing, rather than returning early with no theta.
+        """
+        item = make_db_item()
+        history = [make_response("r1", item, is_correct=True)]
+
+        (theta, _, next_public, is_finished, _), mocks = await self._step(
+            make_attempt, make_quiz_module, eligible=[item], history=history
+        )
+
+        assert theta["math"] > 0.0
+        mocks["upsert_theta"].assert_any_await("enr1", "math", theta["math"])
+        assert is_finished is True
+        assert next_public is None
+
+    @pytest.mark.asyncio
+    async def test_no_crash_when_every_item_was_answered_correctly_before(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        With repeats of correct answers disabled and every item already
+        answered correctly, the repeat filter leaves nothing to ask. Regression:
+        it returns None, which step_attempt used to iterate over.
+        """
+        items = _items(make_db_item, 3)
+        history = [make_response(f"r{k}", items[k], is_correct=True) for k in range(3)]
+
+        (theta, _, next_public, is_finished, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history,
+            quiz=MagicMock(repeatCorrectQuestions=False),
+            correct_item_ids={it.id for it in items},
+        )
+
+        assert theta["math"] > 0.0
+        assert is_finished is True
+        assert next_public is None
+
+    @pytest.mark.asyncio
+    async def test_concept_without_quiz_threshold_uses_model_default(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        An item in scope from a module with no QuizModule (e.g. an explicitly
+        included item) gets the model's default threshold rather than raising
+        KeyError, and mastery is reported against that same threshold.
         """
         from studycat_service.service.core import step_attempt
 
-        attempt  = make_attempt(fixed_length=5)
-        db_item  = make_db_item()
-        response = make_response("resp1", db_item, is_correct=True)
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=attempt), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[db_item]), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module(threshold=2.0)]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={}), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[response]), \
-             patch("studycat_service.service.core.repo.get_response_by_id",
-                   new_callable=AsyncMock,
-                   return_value=response), \
-             patch("studycat_service.service.core.repo.upsert_theta",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.attach_engine_snapshot_to_response",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
+        math = _items(make_db_item, 3)
+        reading = _items(make_db_item, 3, module_id="reading")
+        current = make_response("r1", reading[0], is_correct=True)
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=[*math, *reading],
+            quiz_modules=[make_quiz_module("math")],
+            history=[current],
+            attempt_responses=[current],
+            response=current,
+        )
+        with stack:
+            theta, mastery, _, _, _ = await step_attempt("attempt1", "r1")
 
-            theta, _, _, _, _ = await step_attempt("attempt1", "resp1")
+        assert set(theta) == {"math", "reading"}
+        assert mastery["reading"] == (theta["reading"] > 1.0)
 
-        assert theta["math"] > 0.0
+    @pytest.mark.asyncio
+    async def test_next_item_is_not_one_already_asked(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """The next item must come from the items not yet asked in this attempt."""
+        items = _items(make_db_item, 4)
+        history = [make_response(f"r{k}", items[k], is_correct=True) for k in range(3)]
+
+        (_, _, next_public, is_finished, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history
+        )
+
+        assert is_finished is False
+        assert next_public.item_id == items[3].id
 
     @pytest.mark.asyncio
     async def test_finished_when_response_count_equals_fixed_length(
-        self,
-        make_db_item,
-        make_quiz_module,
-        make_attempt,
-        make_response
+        self, make_db_item, make_quiz_module, make_attempt, make_response
         ):
         """
         When the number of recorded responses equals fixedLengthN, step_attempt
         must not select another item and must return is_finished=True with
-        next_public=None. Uses fixed_length=1 and one response so the limit
-        is hit immediately. Confirms the fixed-length stopping rule is enforced
-        even when items remain in the pool.
+        next_public=None, even when items remain in the pool.
         """
-        from studycat_service.service.core import step_attempt
+        items = _items(make_db_item, 4)
+        history = [make_response("r1", items[0], is_correct=True)]
 
-        attempt  = make_attempt(fixed_length=1)
-        db_item  = make_db_item()
-        response = make_response("resp1", db_item, is_correct=True)
-
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=attempt), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[db_item]), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module(threshold=2.0)]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={}), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[response]), \
-             patch("studycat_service.service.core.repo.get_response_by_id",
-                   new_callable=AsyncMock,
-                   return_value=response), \
-             patch("studycat_service.service.core.repo.upsert_theta",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.attach_engine_snapshot_to_response",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
-
-            _, _, next_public, is_finished, _ = await step_attempt("attempt1", "resp1")
+        (_, _, next_public, is_finished, _), _ = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history, fixed_length=1
+        )
 
         assert is_finished is True
         assert next_public is None
 
     @pytest.mark.asyncio
     async def test_snapshot_persisted_for_response(
-        self,
-        make_db_item,
-        make_quiz_module,
-        make_attempt,
-        make_response
+        self, make_db_item, make_quiz_module, make_attempt, make_response
         ):
         """
         After processing a response, step_attempt must call
-        attach_engine_snapshot_to_response exactly once with the response_id
-        and a snapshot keyword argument. Uses a dedicated AsyncMock for the
-        attach call and asserts assert_awaited_once() to confirm the repo
-        write happened and was not accidentally called twice or skipped.
+        attach_engine_snapshot_to_response exactly once, for that response,
+        with the theta it returned.
         """
-        from studycat_service.service.core import step_attempt
+        items = _items(make_db_item, 4)
+        history = [make_response("r1", items[0], is_correct=True)]
 
-        attempt     = make_attempt(fixed_length=5)
-        db_item     = make_db_item()
-        response    = make_response("resp1", db_item, is_correct=True)
-        mock_attach = AsyncMock()
+        (theta, _, _, _, _), mocks = await self._step(
+            make_attempt, make_quiz_module, eligible=items, history=history
+        )
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=attempt), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[db_item]), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module(threshold=2.0)]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={}), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[response]), \
-             patch("studycat_service.service.core.repo.get_response_by_id",
-                   new_callable=AsyncMock,
-                   return_value=response), \
-             patch("studycat_service.service.core.repo.upsert_theta",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.attach_engine_snapshot_to_response",
-                   mock_attach), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(allowRepeatCorrect=False)):
-
-            await step_attempt("attempt1", "resp1")
-
-        mock_attach.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_prior_theta_is_seeded_before_response_applied(
-        self,
-        make_db_item,
-        make_quiz_module,
-        make_attempt,
-        make_response,
-        ):
-        """
-        When the enrollment has a stored theta from a previous attempt,
-        step_attempt must seed the model with that value before applying
-        the current response. A correct response on top of a seeded theta
-        of 1.8 should produce a theta strictly greater than 1.8. Uses a seeded
-        theta of 1.8 and fixed_length=5 so the attempt is not immediately
-        finished and the updated theta is returned.
-        """
-        from studycat_service.service.core import step_attempt
-
-        attempt  = make_attempt(fixed_length=5)
-        db_item  = make_db_item()
-        response = make_response("resp1", db_item, is_correct=True)
-
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=attempt), \
-             patch("studycat_service.service.core.repo.list_eligible_items_for_quiz",
-                   new_callable=AsyncMock,
-                   return_value=[db_item]), \
-             patch("studycat_service.service.core.repo.get_quiz_modules",
-                   new_callable=AsyncMock,
-                   return_value=[make_quiz_module(threshold=2.0)]), \
-             patch("studycat_service.service.core.repo.get_thetas_for_enrollment",
-                   new_callable=AsyncMock,
-                   return_value={"math": 1.8}), \
-             patch("studycat_service.service.core.repo.list_responses",
-                   new_callable=AsyncMock,
-                   return_value=[response]), \
-             patch("studycat_service.service.core.repo.get_response_by_id",
-                   new_callable=AsyncMock,
-                   return_value=response), \
-             patch("studycat_service.service.core.repo.upsert_theta",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.attach_engine_snapshot_to_response",
-                   new_callable=AsyncMock), \
-             patch("studycat_service.service.core.repo.get_quiz",
-                   new_callable=AsyncMock,
-                   return_value=MagicMock(repeatCorrectQuestions=True)):
-
-            theta, _, _, _, _ = await step_attempt("attempt1", "resp1")
-
-        assert theta["math"] > 1.8
+        mocks["attach_engine_snapshot_to_response"].assert_awaited_once()
+        args, kwargs = mocks["attach_engine_snapshot_to_response"].await_args
+        assert args[0] == "r1"
+        assert json.loads(kwargs["snapshot"]) == pytest.approx(theta)
 
     @pytest.mark.asyncio
     async def test_unknown_attempt_raises(self):
@@ -608,8 +682,44 @@ class TestStepAttempt:
         """
         from studycat_service.service.core import step_attempt
 
-        with patch("studycat_service.service.core.repo.get_attempt",
-                   new_callable=AsyncMock,
-                   return_value=None):
+        with patch(f"{CORE_REPO}.get_attempt", new_callable=AsyncMock, return_value=None):
             with pytest.raises(ValueError, match="Unknown attempt_id"):
                 await step_attempt("bad", "resp1")
+
+
+# ---------------------------------------------------------------------------
+# estimate_thetas
+# ---------------------------------------------------------------------------
+
+class TestEstimateThetas:
+    """
+    estimate_thetas is what recompute_thetas writes, so it must agree with the
+    theta step_attempt persists for the same history.
+    """
+
+    @pytest.mark.asyncio
+    async def test_matches_step_attempt(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        from studycat_service.scripts.recompute_thetas import estimate_thetas
+        from studycat_service.service.core import step_attempt
+
+        items = _items(make_db_item, 8)
+        history = [make_response(f"r{k}", items[k], is_correct=k != 2) for k in range(5)]
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=items,
+            quiz_modules=[make_quiz_module(threshold=3.0)],
+            history=history,
+            attempt_responses=history,
+            response=history[-1],
+        )
+        with stack:
+            theta, _, _, _, _ = await step_attempt("attempt1", history[-1].id)
+
+        assert estimate_thetas(history, ["math"]) == pytest.approx(theta)
+
+    def test_concept_without_responses_gets_prior(self):
+        from studycat_service.scripts.recompute_thetas import estimate_thetas
+
+        assert estimate_thetas([], ["math"]) == {"math": 0.0}

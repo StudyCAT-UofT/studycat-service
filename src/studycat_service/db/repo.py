@@ -84,6 +84,33 @@ async def list_responses(attempt_id: str) -> list[Response]:
     )
 
 
+async def list_responses_for_enrollment(
+    enrollment_id: str,
+    module_ids: list[str],
+) -> list[Response]:
+    """
+    Fetch every Response an enrollment has given to items in the given modules.
+
+    Args:
+        enrollment_id: Primary key of the Enrollment whose responses to fetch.
+        module_ids:    Modules whose items' responses to include.
+
+    Returns:
+        Response records ordered by answeredAt ascending, each with its item
+        included.
+    """
+    if not module_ids:
+        return []
+    return await db.response.find_many(
+        where={
+            "attempt": {"enrollmentId": enrollment_id},
+            "item": {"moduleId": {"in": module_ids}},
+        },
+        order={"answeredAt": "asc"},
+        include={"item": True},
+    )
+
+
 async def get_response_by_id(response_id: str) -> Response | None:
     """Fetch a specific Response by ID with item and options included."""
     return await db.response.find_unique(
