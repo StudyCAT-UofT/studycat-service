@@ -89,10 +89,7 @@ async def list_responses_for_enrollment(
     module_ids: list[str],
 ) -> list[Response]:
     """
-    Fetch every Response an enrollment has given to items in the given modules,
-    across all of its attempts and quizzes, oldest first.
-
-    This is the evidence theta is estimated from: see service/core.py.
+    Fetch every Response an enrollment has given to items in the given modules.
 
     Args:
         enrollment_id: Primary key of the Enrollment whose responses to fetch.
@@ -100,7 +97,7 @@ async def list_responses_for_enrollment(
 
     Returns:
         Response records ordered by answeredAt ascending, each with its item
-        included. Empty if the enrollment has not answered any such item.
+        included.
     """
     if not module_ids:
         return []

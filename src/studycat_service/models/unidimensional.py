@@ -105,22 +105,21 @@ class UnidimensionalModel:
             self.questions_left = False
             return None
 
-    def load_history(self, history: list[tuple[int, TestItem]]) -> None:
+    def record_responses(self, responses: list[tuple[int, TestItem]]) -> None:
         """
-        Estimate theta from responses the student has already given, without
-        touching the item pool.
+        Record responses and update the ability estimate once over all of them.
 
-        Unlike record_response, the items need not be in this model's pool: the
-        history is evidence about the student, while the pool holds only the items
-        still available to ask. Theta is estimated once over the whole history,
-        starting from the model's prior. With an empty history, theta is unchanged.
+        The items need not be in the item pool, which is left unchanged. Sets
+        mastery_reached from the new theta, so this skill stops being asked once
+        the student is over the mastery threshold. With no responses, theta is
+        unchanged.
 
         Arguments:
-            history: (response, item) pairs, response being 1 if correct and 0 if not.
+            responses: (response, item) pairs, response being 1 if correct and 0 if not.
         """
-        if not history:
+        if not responses:
             return
-        for response, item in history:
+        for response, item in responses:
             self.adaptive_test.response_pattern.append(response)
             self.adaptive_test.answered_items.append(item)
 
@@ -131,19 +130,12 @@ class UnidimensionalModel:
 
     def record_response(self, response: int, item: TestItem) -> None:
         """
-        Record a response and update ability estimate.
+        Record a response to an item in the pool, remove the item from the pool,
+        and update the ability estimate.
+
+        Arguments:
+            response: 1 if correct and 0 if not.
+            item:     The TestItem answered. Must be the object held by the pool.
         """
-        # store response + item
-        self.adaptive_test.response_pattern.append(response)
-        self.adaptive_test.answered_items.append(item)
         self.adaptive_test.item_pool.delete_item(item)
-
-        # update theta using TestAssembler's estimation method
-        est, se = self.adaptive_test.estimate_ability_level()
-        self.adaptive_test.ability_level = est
-        self.adaptive_test.standard_error = se
-
-        # if the student has reached the mastery threshold, stop asking questions from this skill
-
-        if self.get_theta() > self.mastery_threshold:
-            self.mastery_reached = True
+        self.record_responses([(response, item)])

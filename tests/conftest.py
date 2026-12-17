@@ -96,8 +96,7 @@ def _make_response(response_id, db_item, is_correct=True):
     Associates the response with a specific DB item so that step_attempt can
     look up the item's IRT parameters and moduleId when replaying history.
     is_correct drives which direction theta moves after the response is
-    processed. itemId matches db_item.id as on a real Response row; code that
-    filters items by the responses already given relies on it.
+    processed.
     """
     r = MagicMock()
     r.id        = response_id

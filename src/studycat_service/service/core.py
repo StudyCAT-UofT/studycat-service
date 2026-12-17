@@ -3,10 +3,13 @@ Core orchestration that binds DB state <-> engine adapter.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Protocol
 
 from adaptivetesting.models import ItemPool, TestItem
+from prisma.models import Attempt, Item
 
 from ..config import settings
 from ..db import repo
@@ -29,6 +32,18 @@ class PublicItem:
     reference: str | None = None
 
 
+# A Protocol representing a Prisma Response or a SimpleNamespace
+# returned by step_attempt's fallback path (no response_id, only item_id and answer_index).
+class _ResponseLike(Protocol):
+    """
+    The fields of a Response that theta estimation reads. Met by a Response
+    record with its item included, and by a response not yet saved to the DB.
+    """
+    itemId: str
+    isCorrect: bool
+    item: Item | None
+
+
 def _label_from_index(idx: int) -> str:
     # TODO: Don't restrict to A..D.
     mapping = ["A", "B", "C", "D"]
@@ -41,7 +56,7 @@ def _index_from_label(label: str) -> int:
 
 
 def _build_item_pools(
-        items
+        items: Iterable[Item]
     ) -> tuple[list[str], dict[str, ItemPool], dict[TestItem, str], dict[TestItem, str]]:
     """
     Create ItemPools per concept and maintain reverse maps:
@@ -71,7 +86,7 @@ def _build_item_pools(
     return concepts, pools, testitem_to_itemid, testitem_to_skill
 
 
-def _public_item_payload(db_item) -> PublicItem:
+def _public_item_payload(db_item: Item) -> PublicItem:
     """
     Convert a Prisma Item record into a PublicItem dataclass for the API layer.
 
@@ -113,7 +128,10 @@ def _snapshot_payload(theta: dict[str, float], mastery: dict[str, bool]) -> str:
     return json.dumps(snapshot)
 
 
-def _history_by_concept(responses, concepts) -> dict[str, list[tuple[int, TestItem]]]:
+def _history_by_concept(
+    responses: Iterable[_ResponseLike],
+    concepts: Iterable[str],
+) -> dict[str, list[tuple[int, TestItem]]]:
     """
     Turn an enrollment's past responses into (response, TestItem) pairs per concept,
     the evidence each concept's theta is estimated from.
@@ -127,7 +145,7 @@ def _history_by_concept(responses, concepts) -> dict[str, list[tuple[int, TestIt
         responses: Response records with item included, oldest first.
         concepts:  The concepts to build histories for.
     """
-    latest = {}
+    latest: dict[str, _ResponseLike] = {}
     for r in responses:  # oldest first, so a later response replaces an earlier one
         latest[r.itemId] = r
 
@@ -144,8 +162,8 @@ def _history_by_concept(responses, concepts) -> dict[str, list[tuple[int, TestIt
 
 
 def estimate_thetas(
-    responses,
-    concepts,
+    responses: Iterable[_ResponseLike],
+    concepts: Iterable[str],
     prior_mu: float | None = None,
     prior_sigma2: float | None = None,
 ) -> dict[str, float]:
@@ -170,17 +188,17 @@ def estimate_thetas(
         mastery_thresholds={},
     )
     for skill, pairs in _history_by_concept(responses, concepts).items():
-        model.models[skill].load_history(pairs)
+        model.models[skill].record_responses(pairs)
     return {skill: uni.get_theta() for skill, uni in model.models.items()}
 
 
 async def _build_model_from_history(
-    attempt,
+    attempt: Attempt,
     concepts: list[str],
     pools: dict[str, ItemPool],
     prior_mu: float,
     prior_sigma2: float,
-    extra_responses=(),
+    extra_responses: Iterable[_ResponseLike] = (),
 ) -> tuple[MultidimensionalModel, dict[str, float]]:
     """
     Build the model for an attempt and estimate each concept's theta from the
@@ -221,12 +239,15 @@ async def _build_model_from_history(
     responses = await repo.list_responses_for_enrollment(attempt.enrollmentId, concepts)
     history = _history_by_concept([*responses, *extra_responses], concepts)
     for skill, pairs in history.items():
-        model.models[skill].load_history(pairs)
+        model.models[skill].record_responses(pairs)
 
     return model, thr
 
 
-async def _filter_repeat_correct_items(attempt, items):
+async def _filter_repeat_correct_items(
+    attempt: Attempt,
+    items: list[Item],
+) -> list[Item] | None:
     """
     If quiz does NOT allow repeats, remove items that this student
     has previously answered correctly on this quiz.
@@ -397,11 +418,12 @@ async def step_attempt(
     seen_ids = {r.itemId for r in all_responses}
     if response:
         seen_ids.add(response.itemId)
+
     items = [q for q in items if q.id not in seen_ids]
     _, pools, _, _ = _build_item_pools(items)
 
     used_response_id: str | None = None
-    extra_responses = []
+    extra_responses: list[_ResponseLike] = []
 
     if response:
         # The response is in the DB, so it is part of the enrollment's history
