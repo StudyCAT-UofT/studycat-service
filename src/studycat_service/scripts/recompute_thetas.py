@@ -2,7 +2,7 @@
 Recompute every stored Theta from the responses on record.
 
 Theta rows are a cache of the estimate init_attempt and step_attempt make from
-an enrollment's full response history (service.core.estimate_thetas). Rows
+an enrollment's full response history (see estimate_thetas below). Rows
 written by earlier versions of the service are wrong: some ignored every
 response and kept the prior, others counted responses more than once. This
 script recomputes each one the way the service now does.
@@ -23,13 +23,45 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+from collections.abc import Iterable
 
+from ..config import settings
 from ..db import repo
 from ..db.client import db
-from ..service.core import estimate_thetas
+from ..engine.adapter import build_multidim_model
+from ..service.core import _history_by_concept, _ResponseLike
 
 # Changes smaller than this are reported as unchanged and not written
 TOLERANCE = 1e-6
+
+
+def estimate_thetas(
+    responses: Iterable[_ResponseLike],
+    concepts: Iterable[str],
+    prior_mu: float | None = None,
+    prior_sigma2: float | None = None,
+) -> dict[str, float]:
+    """
+    Estimate theta per concept from the given responses, as init_attempt and
+    step_attempt do, without any item pool or quiz.
+
+    Args:
+        responses:    Response records with item included, oldest first.
+        concepts:     Concepts to estimate; one with no responses gets prior_mu.
+        prior_mu:     Normal prior mean; settings.prior_mu if None.
+        prior_sigma2: Normal prior variance; settings.prior_sigma2 if None.
+    """
+    concepts = list(concepts)
+    model = build_multidim_model(
+        concepts=concepts,
+        pools_by_concept={},
+        prior_mu=settings.prior_mu if prior_mu is None else prior_mu,
+        prior_sigma2=settings.prior_sigma2 if prior_sigma2 is None else prior_sigma2,
+        mastery_thresholds={},
+    )
+    for skill, pairs in _history_by_concept(responses, concepts).items():
+        model.models[skill].record_responses(pairs)
+    return {skill: uni.get_theta() for skill, uni in model.models.items()}
 
 
 async def recompute(apply: bool, enrollment_id: str | None) -> None:

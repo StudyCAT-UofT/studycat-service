@@ -590,6 +590,34 @@ class TestStepAttempt:
         assert next_public is None
 
     @pytest.mark.asyncio
+    async def test_concept_without_quiz_threshold_uses_model_default(
+        self, make_db_item, make_quiz_module, make_attempt, make_response
+        ):
+        """
+        An item in scope from a module with no QuizModule (e.g. an explicitly
+        included item) gets the model's default threshold rather than raising
+        KeyError, and mastery is reported against that same threshold.
+        """
+        from studycat_service.service.core import step_attempt
+
+        math = _items(make_db_item, 3)
+        reading = _items(make_db_item, 3, module_id="reading")
+        current = make_response("r1", reading[0], is_correct=True)
+        stack, _ = _patch_repo(
+            attempt=make_attempt(),
+            eligible=[*math, *reading],
+            quiz_modules=[make_quiz_module("math")],
+            history=[current],
+            attempt_responses=[current],
+            response=current,
+        )
+        with stack:
+            theta, mastery, _, _, _ = await step_attempt("attempt1", "r1")
+
+        assert set(theta) == {"math", "reading"}
+        assert mastery["reading"] == (theta["reading"] > 1.0)
+
+    @pytest.mark.asyncio
     async def test_next_item_is_not_one_already_asked(
         self, make_db_item, make_quiz_module, make_attempt, make_response
         ):
@@ -673,7 +701,8 @@ class TestEstimateThetas:
     async def test_matches_step_attempt(
         self, make_db_item, make_quiz_module, make_attempt, make_response
         ):
-        from studycat_service.service.core import estimate_thetas, step_attempt
+        from studycat_service.scripts.recompute_thetas import estimate_thetas
+        from studycat_service.service.core import step_attempt
 
         items = _items(make_db_item, 8)
         history = [make_response(f"r{k}", items[k], is_correct=k != 2) for k in range(5)]
@@ -691,6 +720,6 @@ class TestEstimateThetas:
         assert estimate_thetas(history, ["math"]) == pytest.approx(theta)
 
     def test_concept_without_responses_gets_prior(self):
-        from studycat_service.service.core import estimate_thetas
+        from studycat_service.scripts.recompute_thetas import estimate_thetas
 
         assert estimate_thetas([], ["math"]) == {"math": 0.0}
